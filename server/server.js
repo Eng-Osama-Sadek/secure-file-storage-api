@@ -4,9 +4,12 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const { v4: uuidv4 } = require('uuid');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+const JWT_SECRET = process.env.JWT_SECRET || 'development-only-change-me';
 
 // === Middlewares ===
 app.use(cors());
@@ -27,6 +30,24 @@ let db = {
         { id: '1', name: 'New folder 1', fileCount: 3 },
         { id: '2', name: 'testing', fileCount: 0 }
     ]
+};
+
+const authenticate = (req, res, next) => {
+    const authHeader = req.headers.authorization;
+    const token = authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7)
+        : null;
+
+    if (!token) {
+        return res.status(401).json({ error: 'Authentication required.' });
+    }
+
+    try {
+        req.user = jwt.verify(token, JWT_SECRET);
+        next();
+    } catch (error) {
+        return res.status(401).json({ error: 'Invalid or expired token.' });
+    }
 };
 
 // OWASP Security: Multer Storage Config with UUID renaming
@@ -60,7 +81,7 @@ const upload = multer({
 // === Authentication Endpoints ===
 
 // Register User (إنشاء حساب جديد)
-app.post('/api/auth/register', (req, res) => {
+app.post('/api/auth/register', async (req, res) => {
     const { email, password } = req.body;
     if (!email || !password) {
         return res.status(400).json({ error: 'Email and password are required.' });
@@ -71,32 +92,37 @@ app.post('/api/auth/register', (req, res) => {
         return res.status(400).json({ error: 'User already exists.' });
     }
 
-    const newUser = { id: uuidv4(), email, password };
+    const newUser = { id: uuidv4(), email, password: await bcrypt.hash(password, 10) };
     db.users.push(newUser);
     res.status(201).json({ message: 'Registration successful! Please log in.' });
 });
 
 // Login User (تسجيل الدخول)
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
     const { email, password } = req.body;
-    const user = db.users.find(u => u.email === email && u.password === password);
+    const user = db.users.find(u => u.email === email);
 
-    if (!user) {
+    if (!user || !(await bcrypt.compare(password, user.password))) {
         return res.status(401).json({ error: 'Invalid email or password.' });
     }
 
-    res.json({ token: `token-${user.id}`, email: user.email });
+    const token = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: '8h' });
+    res.json({ token, email: user.email });
 });
 
 // === REST API Endpoints ===
 
 // Get All Files
-app.get('/api/files', (req, res) => {
-    res.json(db.files);
+app.get('/api/health', (req, res) => {
+    res.json({ status: 'ok' });
+});
+
+app.get('/api/files', authenticate, (req, res) => {
+    res.json(db.files.filter(file => file.ownerId === req.user.id));
 });
 
 // Upload File Endpoint
-app.post('/api/files/upload', upload.single('file'), (req, res) => {
+app.post('/api/files/upload', authenticate, upload.single('file'), (req, res) => {
     if (!req.file) {
         return res.status(400).json({ error: 'No file uploaded or file extension rejected.' });
     }
@@ -109,6 +135,7 @@ app.post('/api/files/upload', upload.single('file'), (req, res) => {
         mimeType: req.file.mimetype,
         isPublic: false,
         createdAt: new Date(),
+        ownerId: req.user.id,
         path: req.file.path
     };
 
@@ -117,8 +144,24 @@ app.post('/api/files/upload', upload.single('file'), (req, res) => {
 });
 
 // Delete File
-app.delete('/api/files/:id', (req, res) => {
-    const fileIndex = db.files.findIndex(f => f.id === req.params.id);
+app.patch('/api/files/:id/public', authenticate, (req, res) => {
+    const file = db.files.find(f => f.id === req.params.id && f.ownerId === req.user.id);
+    if (!file) return res.status(404).json({ error: 'File not found' });
+
+    file.isPublic = Boolean(req.body.isPublic);
+    res.json(file);
+});
+
+app.get('/api/files/download/:id', authenticate, (req, res) => {
+    const file = db.files.find(f => f.id === req.params.id && f.ownerId === req.user.id);
+    if (!file) return res.status(404).json({ error: 'File not found' });
+    if (!fs.existsSync(file.path)) return res.status(404).json({ error: 'File is unavailable.' });
+
+    res.download(file.path, file.originalName);
+});
+
+app.delete('/api/files/:id', authenticate, (req, res) => {
+    const fileIndex = db.files.findIndex(f => f.id === req.params.id && f.ownerId === req.user.id);
     if (fileIndex === -1) return res.status(404).json({ error: 'File not found' });
 
     const file = db.files[fileIndex];
@@ -138,6 +181,14 @@ app.get('/api/public/files/:storedName', (req, res) => {
     res.sendFile(file.path);
 });
 
+app.get('/api/public/files/id/:id', (req, res) => {
+    const file = db.files.find(f => f.id === req.params.id && f.isPublic);
+    if (!file) return res.status(403).json({ error: 'Access denied or private file.' });
+    if (!fs.existsSync(file.path)) return res.status(404).json({ error: 'File is unavailable.' });
+
+    res.download(file.path, file.originalName);
+});
+
 // === Global Error Handler (Catches Multer & Standard Errors) ===
 app.use((err, req, res, next) => {
     if (err instanceof multer.MulterError) {
@@ -151,12 +202,20 @@ app.use((err, req, res, next) => {
     next();
 });
 
+app.use('/api', (req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+});
+
 // === SPA Fallback Route (Express 4 & Express 5 Compatible) ===
 app.use((req, res) => {
     res.sendFile(path.join(__dirname, '../client/index.html'));
 });
 
-// Start Server
-app.listen(PORT, () => {
-    console.log(`Server running securely on http://localhost:${PORT}`);
-});
+// Start locally, and export the app for Vercel serverless deployments.
+if (require.main === module) {
+    app.listen(PORT, () => {
+        console.log(`Server running securely on http://localhost:${PORT}`);
+    });
+}
+
+module.exports = app;

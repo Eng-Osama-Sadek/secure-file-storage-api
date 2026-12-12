@@ -248,7 +248,7 @@
 
     <!-- ==================== SCRIPT ==================== -->
     <script>
-        const API_URL = 'http://localhost:5000/api';
+        const API_URL = '/api';
         let currentMode = 'login';
         let allFiles = [];
         let filteredFiles = [];
@@ -366,7 +366,13 @@
         // --- DASHBOARD LOGIC ---
         async function fetchFiles() {
             try {
-                const res = await fetch(`${API_URL}/files`);
+                const res = await fetch(`${API_URL}/files`, {
+                    headers: { Authorization: `Bearer ${localStorage.getItem('authToken')}` }
+                });
+                if (res.status === 401) {
+                    logout();
+                    return;
+                }
                 allFiles = await res.json();
                 filteredFiles = [...allFiles];
                 updateStatsAndStorage();
@@ -400,6 +406,51 @@
         return;
     }
 
+            async function uploadFile(input) {
+                const file = input.files && input.files[0];
+                if (!file) return;
+
+                const formData = new FormData();
+                formData.append('file', file);
+
+                try {
+                    const res = await fetch(`${API_URL}/files/upload`, {
+                        method: 'POST',
+                        headers: { Authorization: `Bearer ${localStorage.getItem('authToken')}` },
+                        body: formData
+                    });
+                    if (!res.ok) {
+                        const data = await res.json();
+                        alert(data.error || 'Upload failed.');
+                    } else {
+                        fetchFiles();
+                    }
+                } catch (err) {
+                    alert('Upload failed due to a server connection error.');
+                } finally {
+                    input.value = '';
+                }
+            }
+
+            async function toggleFilePublicStatus(fileId) {
+                const file = allFiles.find(item => item.id === fileId);
+                if (!file) return;
+
+                try {
+                    const res = await fetch(`${API_URL}/files/${fileId}/public`, {
+                        method: 'PATCH',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            Authorization: `Bearer ${localStorage.getItem('authToken')}`
+                        },
+                        body: JSON.stringify({ isPublic: !file.isPublic })
+                    });
+                    if (res.ok) fetchFiles();
+                } catch (err) {
+                    console.error('Could not update file visibility:', err);
+                }
+            }
+
     grid.innerHTML = files.map(file => `
         <div class="bg-cardBg border border-gray-800/80 rounded-2xl p-4 relative group hover:border-gray-700 transition">
             <div class="flex items-center justify-between mb-3">
@@ -412,9 +463,9 @@
                     <button onclick="copyShareLink('${file.id}')" title="Copy Share Link" class="text-gray-500 hover:text-emerald-400 p-1 transition">
                         <i class="fa-solid fa-share-nodes text-xs"></i>
                     </button>
-                    <a href="${API_URL}/files/download/${file.id}" target="_blank" download title="Download File" class="text-gray-500 hover:text-indigo-400 p-1 transition">
+                    <button onclick="downloadFile('${file.id}', '${file.originalName.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}')" title="Download File" class="text-gray-500 hover:text-indigo-400 p-1 transition">
                         <i class="fa-solid fa-download text-xs"></i>
-                    </a>
+                    </button>
                     <button onclick="deleteFile('${file.id}')" title="Delete File" class="text-gray-500 hover:text-red-400 p-1 transition">
                         <i class="fa-solid fa-trash text-xs"></i>
                     </button>
@@ -434,7 +485,7 @@
 
 // دالة نسخ رابط المشاركة إلى الحافظة
 function copyShareLink(fileId) {
-    const shareUrl = `${window.location.origin}/share/${fileId}`;
+    const shareUrl = `${window.location.origin}/api/public/files/id/${fileId}`;
     navigator.clipboard.writeText(shareUrl).then(() => {
         alert("Share link copied to clipboard:\n" + shareUrl);
     }).catch(err => {
@@ -442,10 +493,38 @@ function copyShareLink(fileId) {
     });
 }
 
+        async function downloadFile(fileId, originalName) {
+            try {
+                const res = await fetch(`${API_URL}/files/download/${fileId}`, {
+                    headers: { Authorization: `Bearer ${localStorage.getItem('authToken')}` }
+                });
+                if (!res.ok) {
+                    const data = await res.json();
+                    alert(data.error || 'Download failed.');
+                    return;
+                }
+
+                const blob = await res.blob();
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = originalName;
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+                URL.revokeObjectURL(url);
+            } catch (err) {
+                alert('Download failed due to a server connection error.');
+            }
+        }
+
         async function deleteFile(fileId) {
             if(!confirm("Are you sure you want to delete this file?")) return;
             try {
-                const res = await fetch(`${API_URL}/files/${fileId}`, { method: 'DELETE' });
+                const res = await fetch(`${API_URL}/files/${fileId}`, {
+                    method: 'DELETE',
+                    headers: { Authorization: `Bearer ${localStorage.getItem('authToken')}` }
+                });
                 if(res.ok) {
                     fetchFiles();
                 } else {
